@@ -1,0 +1,590 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<style>
+body {
+  margin: 0;
+  font-family: 'Courier New', monospace;
+  background: #F9E9F2;
+  border: 3px solid #BBA5D1;
+  border-radius: 11px;
+  padding: 10px;
+  box-sizing: border-box;
+  text-align: center;
+  color: #6F5C8C;
+}
+canvas {
+  width: 100%;
+  max-width: 640px;
+  border-radius: 8px;
+  background: #222;
+}
+button {
+  margin: 4px;
+  padding: 8px 12px;
+  border: 2px solid #BCA5D0;
+  border-radius: 12px;
+  background: white;
+  color: #6F5C8C;
+  font-weight: bold;
+  cursor: pointer;
+}
+button.on { background: #DCD4F8; }
+.dot {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+}
+#status { font-weight: bold; margin: 6px; }
+</style>
+
+<script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+</head>
+
+<body>
+
+<div id="status">Loading OpenCV...</div>
+<canvas id="view" width="640" height="480"></canvas>
+
+<div id="colors"></div>
+<div id="modes"></div>
+
+<div>
+  <button id="clear">Clear</button>
+  <button id="predict">Predict</button>
+  <button id="flip">Flip camera</button>
+</div>
+
+<div>
+  1 finger: draw | Fist or 2 fingers: pen up |
+  3: predict | 4 fingers: clear
+</div>
+
+<video id="camera" autoplay muted playsinline
+       style="display:none"></video>
+
+<script>
+const send = (type, data) =>
+  window.parent.postMessage(
+    {isStreamlitMessage: true, type, ...data}, "*"
+  );
+
+send("streamlit:componentReady", {apiVersion: 1});
+
+const el = id => document.getElementById(id);
+const view = el("view");
+const ctx = view.getContext("2d");
+const video = el("camera");
+
+const ink = document.createElement("canvas");
+ink.width = 640;
+ink.height = 480;
+const pen = ink.getContext("2d");
+
+const processing = document.createElement("canvas");
+processing.width = 640;
+processing.height = 480;
+const pctx = processing.getContext("2d");
+
+let color = "#5AE6FF";
+let mode = "Normal";
+let mirrored = true;
+let last = null;
+let hue = 0;
+let history = [];
+let clearSince = 0;
+let predicted = false;
+let lastTime = -1;
+let running = false;
+
+function buttons(box, values, setup, pick) {
+  values.forEach((value, i) => {
+    const b = document.createElement("button");
+    setup(b, value);
+    b.onclick = () => {
+      pick(value);
+      [...el(box).children].forEach(
+        c => c.classList.toggle("on", c === b)
+      );
+    };
+    if (i === 0) b.classList.add("on");
+    el(box).appendChild(b);
+  });
+}
+
+buttons(
+  "colors",
+  ["#5AE6FF", "#FFD700", "#A5234B", "#50EB8C", "#B978EB"],
+  (b, v) => {
+    b.className = "dot";
+    b.style.background = v;
+  },
+  v => color = v
+);
+
+buttons(
+  "modes",
+  ["Normal", "Neon Glow", "Rainbow", "Mirror"],
+  (b, v) => b.textContent = v,
+  v => mode = v
+);
+
+function clearInk() {
+  pen.clearRect(0, 0, ink.width, ink.height);
+  last = null;
+}
+
+function predict() {
+  const out = document.createElement("canvas");
+  out.width = ink.width;
+  out.height = ink.height;
+
+  const o = out.getContext("2d");
+  o.drawImage(ink, 0, 0);
+
+  o.globalCompositeOperation = "source-in";
+  o.fillStyle = "black";
+  o.fillRect(0, 0, out.width, out.height);
+
+  o.globalCompositeOperation = "destination-over";
+  o.fillStyle = "white";
+  o.fillRect(0, 0, out.width, out.height);
+
+  send("streamlit:setComponentValue", {
+    dataType: "json",
+    value: {
+      image: out.toDataURL("image/png"),
+      id: Date.now()
+    }
+  });
+}
+
+el("clear").onclick = clearInk;
+el("predict").onclick = predict;
+el("flip").onclick = () => {
+  mirrored = !mirrored;
+  clearInk();
+};
+
+// Wait for OpenCV.js initialization.
+function waitForOpenCV() {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error("OpenCV loading timeout")),
+      30000
+    );
+
+    function check() {
+      if (window.cv && window.cv.Mat) {
+        clearTimeout(timeout);
+        resolve(window.cv);
+      } else {
+        setTimeout(check, 100);
+      }
+    }
+
+    check();
+  });
+}
+
+// Classical skin segmentation and contour processing.
+function detectHand(frameData) {
+  const cv = window.cv;
+
+  let src, ycrcb, hsv;
+  let skinY, skinH1, skinH2, skinH;
+  let mask, temp, kernel;
+  let contours, hierarchy, distance;
+  let selected = null, handMask, hull, defects;
+
+  try {
+    src = cv.matFromImageData(frameData);
+
+    ycrcb = new cv.Mat();
+    hsv = new cv.Mat();
+
+    cv.cvtColor(src, ycrcb, cv.COLOR_RGBA2YCrCb);
+    cv.cvtColor(src, hsv, cv.COLOR_RGBA2HSV);
+
+    skinY = new cv.Mat();
+    skinH1 = new cv.Mat();
+    skinH2 = new cv.Mat();
+    skinH = new cv.Mat();
+
+    cv.inRange(
+      ycrcb,
+      new cv.Scalar(0, 133, 77, 0),
+      new cv.Scalar(255, 173, 135, 255),
+      skinY
+    );
+
+    cv.inRange(
+      hsv,
+      new cv.Scalar(0, 25, 50, 0),
+      new cv.Scalar(20, 150, 255, 255),
+      skinH1
+    );
+
+    cv.inRange(
+      hsv,
+      new cv.Scalar(160, 25, 50, 0),
+      new cv.Scalar(180, 150, 255, 255),
+      skinH2
+    );
+
+    cv.bitwise_or(skinH1, skinH2, skinH);
+    cv.bitwise_and(skinY, skinH, skinY);
+
+    mask = new cv.Mat();
+    temp = new cv.Mat();
+
+    kernel = cv.getStructuringElement(
+      cv.MORPH_ELLIPSE,
+      new cv.Size(5, 5)
+    );
+
+    cv.morphologyEx(
+      skinY, temp, cv.MORPH_OPEN, kernel
+    );
+
+    cv.morphologyEx(
+      temp, mask, cv.MORPH_CLOSE, kernel
+    );
+
+    contours = new cv.MatVector();
+    hierarchy = new cv.Mat();
+
+    cv.findContours(
+      mask, contours, hierarchy,
+      cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE
+    );
+
+    let maxArea = 0;
+
+    for (let i = 0; i < contours.size(); i++) {
+      const c = contours.get(i);
+      const area = cv.contourArea(c);
+
+      if (area > maxArea) {
+        maxArea = area;
+        if (selected) selected.delete();
+        selected = c;
+      } else {
+        c.delete();
+      }
+    }
+
+    if (!selected || maxArea < 4000) {
+      return null;
+    }
+
+    handMask = cv.Mat.zeros(mask.rows, mask.cols, cv.CV_8UC1);
+    const selectedVector = new cv.MatVector();
+    selectedVector.push_back(selected);
+
+    cv.drawContours(
+      handMask, selectedVector, 0,
+      new cv.Scalar(255), cv.FILLED
+    );
+
+    selectedVector.delete();
+
+    distance = new cv.Mat();
+
+    cv.distanceTransform(
+      handMask, distance, cv.DIST_L2, 5
+    );
+
+    const mm = cv.minMaxLoc(distance);
+    const palmX = mm.maxLoc.x;
+    const palmY = mm.maxLoc.y;
+    const palmRadius = mm.maxVal;
+
+    if (palmRadius < 5) return null;
+
+    // Find the uppermost valid convex-hull point.
+    hull = new cv.Mat();
+
+    cv.convexHull(selected, hull, false, true);
+
+    let tip = null;
+    let farthest = 0;
+
+    for (let i = 0; i < hull.rows; i++) {
+      const x = hull.data32S[i * 2];
+      const y = hull.data32S[i * 2 + 1];
+
+      if (y > palmY + palmRadius * 0.5) continue;
+
+      const d = Math.hypot(x - palmX, y - palmY);
+
+      if (d > farthest) {
+        farthest = d;
+        tip = {x, y};
+      }
+    }
+
+    if (!tip) return null;
+
+    // Estimate finger count using convexity defects.
+    const hullIndices = new cv.Mat();
+
+    cv.convexHull(selected, hullIndices, false, false);
+
+    defects = new cv.Mat();
+
+    let gaps = 0;
+
+    try {
+      if (hullIndices.rows >= 3) {
+        cv.convexityDefects(selected, hullIndices, defects);
+
+        const data = defects.data32S;
+
+        for (let i = 0; i < defects.rows; i++) {
+          const start = data[i * 4];
+          const end = data[i * 4 + 1];
+          const far = data[i * 4 + 2];
+          const depth = data[i * 4 + 3] / 256;
+
+          if (depth <= palmRadius * 0.55) continue;
+
+          const sx = selected.data32S[start * 2];
+          const sy = selected.data32S[start * 2 + 1];
+
+          const ex = selected.data32S[end * 2];
+          const ey = selected.data32S[end * 2 + 1];
+
+          const fx = selected.data32S[far * 2];
+          const fy = selected.data32S[far * 2 + 1];
+
+          const ax = sx - fx;
+          const ay = sy - fy;
+          const bx = ex - fx;
+          const by = ey - fy;
+
+          const cosine =
+            (ax * bx + ay * by) /
+            (Math.hypot(ax, ay) * Math.hypot(bx, by) + 1e-6);
+
+          if (cosine > Math.cos(95 * Math.PI / 180)) {
+            gaps++;
+          }
+        }
+      }
+    } catch (e) {
+      gaps = 0;
+    }
+
+    hullIndices.delete();
+
+    let fingers = farthest > palmRadius * 1.8
+      ? Math.min(5, gaps + 1)
+      : 0;
+
+    if (gaps >= 3) fingers = 4;
+
+    return {
+      x: tip.x,
+      y: tip.y,
+      fingers
+    };
+
+  } catch (error) {
+    console.error("Hand detection error:", error);
+    return null;
+
+  } finally {
+    [
+      src, ycrcb, hsv, skinY, skinH1, skinH2,
+      skinH, mask, temp, kernel, contours,
+      hierarchy, selected, handMask, hull,
+      defects, distance
+    ].forEach(item => {
+      if (item && !item.isDeleted()) item.delete();
+    });
+  }
+}
+
+function stroke(from, to) {
+  pen.lineCap = "round";
+  pen.lineWidth = 8;
+
+  pen.strokeStyle =
+    mode === "Rainbow"
+      ? `hsl(${hue = (hue + 6) % 360},90%,60%)`
+      : color;
+
+  pen.shadowColor = pen.strokeStyle;
+  pen.shadowBlur = mode === "Neon Glow" ? 18 : 0;
+
+  const segments = [[from, to]];
+
+  if (mode === "Mirror") {
+    segments.push(
+      [from, to].map(p => ({
+        x: ink.width - p.x,
+        y: p.y
+      }))
+    );
+  }
+
+  for (const [a, b] of segments) {
+    pen.beginPath();
+    pen.moveTo(a.x, a.y);
+    pen.lineTo(b.x, b.y);
+    pen.stroke();
+  }
+}
+
+function frame() {
+  if (!running) return;
+
+  requestAnimationFrame(frame);
+
+  if (video.readyState < 2 || video.currentTime === lastTime) {
+    return;
+  }
+
+  lastTime = video.currentTime;
+
+  const w = view.width;
+  const h = view.height;
+  const now = performance.now();
+
+  pctx.drawImage(video, 0, 0, w, h);
+
+  let hand = null;
+
+  try {
+    hand = detectHand(
+      pctx.getImageData(0, 0, w, h)
+    );
+  } catch (e) {
+    console.error(e);
+  }
+
+  ctx.save();
+
+  if (mirrored) {
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+  }
+
+  ctx.drawImage(video, 0, 0, w, h);
+  ctx.restore();
+
+  let fingers = -1;
+  let tip = null;
+
+  if (hand) {
+    fingers = hand.fingers;
+
+    tip = {
+      x: mirrored ? w - hand.x : hand.x,
+      y: hand.y
+    };
+
+    history = [...history, fingers].slice(-3);
+  } else {
+    history = [];
+  }
+
+  const steady =
+    history.filter(f => f === fingers).length >= 2
+      ? fingers
+      : -1;
+
+  if (steady === 1) {
+    const point = last
+      ? {
+          x: last.x + 0.6 * (tip.x - last.x),
+          y: last.y + 0.6 * (tip.y - last.y)
+        }
+      : tip;
+
+    stroke(last || point, point);
+    last = point;
+  } else {
+    last = null;
+  }
+
+  if (steady === 3) {
+    if (!predicted) predict();
+    predicted = true;
+  } else if (hand) {
+    predicted = false;
+  }
+
+  if (fingers === 4) {
+    clearSince = clearSince || now;
+
+    if (now - clearSince > 1000) {
+      clearInk();
+    }
+  } else {
+    clearSince = 0;
+  }
+
+  ctx.drawImage(ink, 0, 0);
+
+  if (tip) {
+    ctx.strokeStyle = fingers === 1 ? "white" : "red";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(tip.x, tip.y, 9, 0, 2 * Math.PI);
+    ctx.stroke();
+  }
+
+  el("status").textContent =
+    !hand ? "Show your hand" :
+    clearSince ? "Hold to clear" :
+    fingers === 1 ? "DRAW" :
+    fingers === 3 ? "PREDICT" :
+    "PEN UP";
+}
+
+async function start() {
+  try {
+    el("status").textContent = "Loading OpenCV...";
+
+    await waitForOpenCV();
+
+    el("status").textContent = "Opening camera...";
+
+    const stream =
+      await navigator.mediaDevices.getUserMedia({
+        video: {width: 640, height: 480}
+      });
+
+    video.srcObject = stream;
+    await video.play();
+
+    view.width = ink.width = video.videoWidth || 640;
+    view.height = ink.height = video.videoHeight || 480;
+
+    processing.width = view.width;
+    processing.height = view.height;
+
+    el("status").textContent =
+      "Classical Computer Vision Ready";
+
+    running = true;
+    frame();
+
+  } catch (error) {
+    el("status").textContent =
+      "Camera/OpenCV error: " + error.message;
+  }
+}
+
+start();
+
+</script>
+</body>
+</html>
