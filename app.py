@@ -3,16 +3,12 @@ from streamlit_drawable_canvas import st_canvas
 from PIL import Image
 import numpy as np
 import io
-import os
-import subprocess
-import sys
+import base64
 from pathlib import Path
 
-import cv2
+import streamlit.components.v1 as components
 from PIL import ImageDraw, ImageFont
 
-from fingertip_gesture import get_fingertip
-from hand_segmentation import get_hand_mask
 from model_loader import ensure_model, recognize
 
 st.set_page_config(
@@ -278,6 +274,20 @@ load_model()
 state = st.session_state
 
 st.markdown('<div class="top-text">Draw Anything!</div>', unsafe_allow_html=True)
+air_camera = components.declare_component("air_camera", path=str(Path(__file__).with_name("web_camera")))
+
+if st.toggle("📷 Camera Mode", key="camera_mode"):
+    result_box = st.empty()
+    value = air_camera(key="air_camera", default=None)
+    if value:
+        data = base64.b64decode(value["image"].split(",")[1])
+        label, confidence = recognize(np.array(Image.open(io.BytesIO(data)).convert("RGB"))[:, :, ::-1])
+        if label:
+            result_box.success(f"Prediction: {label}  ({confidence:.0%})")
+        else:
+            result_box.warning("Draw a digit (0-9) first!")
+    st.stop()
+
 left, center, right = st.columns([1.35, 3.5, 1.1], gap="medium")
 uploaded_image = None
 canvas = None
@@ -345,10 +355,7 @@ if canvas is not None and canvas.image_data is not None:
         layer = Image.fromarray(rgba)
         drawing = Image.alpha_composite(Image.new("RGBA", layer.size, "white"), layer)
 
-camera_col, predict_col, result_col = st.columns([1, 1, 2])
-
-if camera_col.button("📷 Camera Mode"):
-    state.camera_mode = not state.camera_mode
+predict_col, result_col = st.columns([1, 3])
 
 if predict_col.button("🔮 Predict"):
     target = uploaded_image if uploaded_image is not None else drawing
@@ -368,18 +375,3 @@ if drawing is not None:
     export.save(buffer, format="PNG")
     st.download_button("💾 Save Drawing", buffer.getvalue(), "AirScribe_Drawing.png", "image/png")
 
-if state.camera_mode:
-    has_screen = os.name == "nt" or sys.platform == "darwin" or bool(os.environ.get("DISPLAY"))
-    if has_screen:
-        st.caption("Live air drawing opens in a separate window (on this computer).")
-        if st.button("▶ Start Air Drawing Studio"):
-            subprocess.Popen([sys.executable, str(Path(__file__).with_name("air_drawing_features.py"))])
-    st.caption("Or take a snapshot to test hand-gesture detection:")
-    shot = st.camera_input("Show your hand")
-    if shot:
-        frame = cv2.imdecode(np.frombuffer(shot.getvalue(), np.uint8), cv2.IMREAD_COLOR)
-        frame = cv2.flip(frame, 1)
-        x, y, gesture, fingers = get_fingertip(get_hand_mask(frame))
-        if x is not None:
-            cv2.circle(frame, (x, y), 10, (0, 0, 255), -1)
-        st.image(frame, channels="BGR", caption=f"Gesture: {gesture} | Fingers: {fingers}")

@@ -32,12 +32,13 @@ streamlit run app.py             # web app
 ## Deployment (Streamlit Community Cloud)
 Create an app from this repository with `app.py` as the main file and Python 3.11. It installs `requirements.txt`.
 
-Live air drawing runs on the desktop only. The online app supports mouse/touch drawing, prediction and a camera snapshot for gesture testing.
+Turn on **Camera Mode** for live air drawing. Hand tracking runs in your browser (allow camera access).
 
 ## Project structure
 | File | Purpose |
 |---|---|
 | `app.py` | Web interface |
+| `web_camera/index.html` | In-browser air drawing |
 | `air_drawing_features.py` | Camera drawing studio |
 | `hand_tracker.py` | MediaPipe hand tracking with classical fallback |
 | `hand_segmentation.py` | Skin and background segmentation |
